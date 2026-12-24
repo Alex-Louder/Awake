@@ -4,8 +4,14 @@ import IOKit
 private let lidInterestCallback: IOServiceInterestCallback = { refCon, _, _, _ in
     guard let refCon else { return }
     let detector = Unmanaged<LidDetector>.fromOpaque(refCon).takeUnretainedValue()
-    MainActor.assumeIsolated {
-        detector.checkState()
+    if Thread.isMainThread {
+        MainActor.assumeIsolated {
+            detector.checkState()
+        }
+    } else {
+        Task { @MainActor in
+            detector.checkState()
+        }
     }
 }
 
@@ -32,9 +38,6 @@ final class LidDetector: ObservableObject {
     isolated deinit {
         stopMonitoring()
     }
-    
-    /// Kept for compatibility; lid monitoring is now event-driven and needs no polling adjustment.
-    func setHighFrequencyMonitoring(_ enabled: Bool) {}
     
     func startMonitoring() {
         stopMonitoring()

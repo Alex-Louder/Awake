@@ -16,20 +16,58 @@ enum PowerError: LocalizedError {
 }
 
 /// Manages system sleep prevention, pmset disablesleep state,
-/// and minimal IOKit power assertions with zero polling or CPU pinning.
+/// and minimal IOKit power assertions with an optional remote-display profile.
 final class PowerManager: @unchecked Sendable {
     static let shared = PowerManager()
     
     private let stateLock = NSLock()
+    private let commandQueue = DispatchQueue(label: "com.playlouder.Awake.power", qos: .userInitiated)
+    
     private var systemSleepAssertionID: IOPMAssertionID = 0
     private var userIdleAssertionID: IOPMAssertionID = 0
+    private var displayIdleAssertionID: IOPMAssertionID = 0
+    private var networkClientAssertionID: IOPMAssertionID = 0
     private var isKeepAwakeActive: Bool = false
+    private var remoteDisplayEnabled: Bool = false
     
     private init() {}
     
+    // MARK: - Diagnostics (for UI & Unit Tests)
+    
+    var activeAssertionCount: Int {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        var count = 0
+        if systemSleepAssertionID != 0 { count += 1 }
+        if userIdleAssertionID != 0 { count += 1 }
+        if displayIdleAssertionID != 0 { count += 1 }
+        if networkClientAssertionID != 0 { count += 1 }
+        return count
+    }
+    
+    var hasRemoteDisplayAssertions: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return displayIdleAssertionID != 0 || networkClientAssertionID != 0
+    }
+    
     // MARK: - pmset disablesleep control
     
-    /// Reads the current system-wide SleepDisabled status from pmset -g.
+    /// Pure parser for `pmset -g` output, directly unit-testable.
+    static func parseSleepDisabled(from output: String) -> Bool {
+        for line in output.components(separatedBy: .newlines) {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.starts(with: "SleepDisabled") {
+                let parts = trimmed.split(whereSeparator: { $0.isWhitespace }).map { String($0) }
+                if parts.count >= 2 {
+                    return parts[1] == "1"
+                }
+            }
+        }
+        return false
+    }
+    
+    /// Reads the current system-wide SleepDisabled status from `pmset -g`.
     func readSleepDisabledStatus() -> Bool {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/pmset")
@@ -43,62 +81,58 @@ final class PowerManager: @unchecked Sendable {
             let data = pipe.fileHandleForReading.readDataToEndOfFile()
             process.waitUntilExit()
             let output = String(decoding: data, as: UTF8.self)
-            
-            for line in output.components(separatedBy: .newlines) {
-                let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-                if trimmed.starts(with: "SleepDisabled") {
-                    // Split on any whitespace (including tabs \t emitted by pmset)
-                    let parts = trimmed.split(whereSeparator: { $0.isWhitespace }).map { String($0) }
-                    if parts.count >= 2 {
-                        return parts[1] == "1"
-                    }
-                }
-            }
+            return Self.parseSleepDisabled(from: output)
         } catch {
             return false
         }
-        return false
     }
     
-    /// Sets the system-wide disablesleep setting without asking for passwords
-    /// using passwordless sudoers, falling back to osascript if needed.
+    /// Non-blocking wrapper executed on the dedicated serial power queue.
+    func readSleepDisabledStatusAsync() async -> Bool {
+        await withCheckedContinuation { continuation in
+            commandQueue.async {
+                continuation.resume(returning: self.readSleepDisabledStatus())
+            }
+        }
+    }
+    
+    /// Sets the system-wide disablesleep setting on a dedicated serial queue
+    /// (never blocking Swift's cooperative thread pool).
+    /// Uses passwordless sudoers first, falling back to osascript only if needed.
     func setSystemSleepDisabled(_ disabled: Bool) async throws {
-        if !disabled {
-            // Releasing assertions BEFORE modifying pmset guarantees
-            // no background assertion keeps the machine awake if pmset succeeds.
-            self.releasePowerAssertions()
-        }
-        
-        // 1. Try passwordless sudo first (runs in 1 millisecond, 0 prompts!)
-        let sudoProcess = Process()
-        sudoProcess.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
-        sudoProcess.arguments = ["-n", "/usr/bin/pmset", "-a", "disablesleep", disabled ? "1" : "0"]
-        var sudoSucceeded = false
-        do {
-            try sudoProcess.run()
-            sudoProcess.waitUntilExit()
-            if sudoProcess.terminationStatus == 0 {
-                sudoSucceeded = true
-            }
-        } catch {
-            sudoSucceeded = false
-        }
-        
-        if sudoSucceeded {
-            if disabled {
-                self.acquirePowerAssertions()
-            } else {
-                self.releasePowerAssertions()
-            }
-            return
-        }
-        
-        // 2. Fallback to osascript only if sudoers entry is not available
-        let command = "/usr/bin/pmset -a disablesleep \(disabled ? 1 : 0)"
-        let script = "do shell script \"\(command)\" with administrator privileges"
-        
         return try await withCheckedThrowingContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
+            commandQueue.async {
+                // 1. Try passwordless sudo first (runs in ~2ms, zero prompts)
+                let sudoProcess = Process()
+                sudoProcess.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
+                sudoProcess.arguments = ["-n", "/usr/bin/pmset", "-a", "disablesleep", disabled ? "1" : "0"]
+                sudoProcess.standardOutput = FileHandle.nullDevice
+                sudoProcess.standardError = FileHandle.nullDevice
+                
+                var sudoSucceeded = false
+                do {
+                    try sudoProcess.run()
+                    sudoProcess.waitUntilExit()
+                    sudoSucceeded = (sudoProcess.terminationStatus == 0)
+                } catch {
+                    sudoSucceeded = false
+                }
+                
+                if sudoSucceeded {
+                    if disabled {
+                        self.acquirePowerAssertions()
+                    } else {
+                        self.releasePowerAssertions()
+                    }
+                    continuation.resume()
+                    return
+                }
+                
+                // 2. Fallback to osascript only if sudoers entry is not available.
+                // Assertions are only modified after the user approves the prompt.
+                let command = "/usr/bin/pmset -a disablesleep \(disabled ? 1 : 0)"
+                let script = "do shell script \"\(command)\" with administrator privileges"
+                
                 var errorDict: NSDictionary?
                 guard let appleScript = NSAppleScript(source: script) else {
                     continuation.resume(throwing: PowerError.commandFailed("No se pudo inicializar AppleScript."))
@@ -130,15 +164,30 @@ final class PowerManager: @unchecked Sendable {
         }
     }
     
+    // MARK: - Remote Display Profile
+    
+    /// Enables or disables optional remote-desktop assertions
+    /// (`PreventUserIdleDisplaySleep` + `NetworkClientActive`).
+    /// Only acquired when Awake! itself is active.
+    func setRemoteDisplayEnabled(_ enabled: Bool) {
+        stateLock.lock()
+        remoteDisplayEnabled = enabled
+        if isKeepAwakeActive {
+            if enabled {
+                acquireRemoteDisplayAssertionsLocked()
+            } else {
+                releaseRemoteDisplayAssertionsLocked()
+            }
+        }
+        stateLock.unlock()
+    }
+    
     // MARK: - IOKit Power Assertions
     
-    /// Acquires only the minimal kernel power assertions required to prevent sleep.
-    /// Deliberately avoids:
-    /// - `.latencyCritical` (pins P-cores / blocks CPU deep C-states, heating the Mac)
-    /// - 30s `IOPMAssertionDeclareUserActivity` heartbeat (fakes keyboard input endlessly)
-    /// - `PreventUserIdleDisplaySleep` (keeps GPU/WindowServer/display hot even when idle)
-    /// - `PreventDiskIdle` (keeps internal/external NVMe SSDs from entering low-power link states)
-    /// - `NetworkClientActive` (pins Wi-Fi radio in full-power D0 state)
+    /// Acquires minimal kernel power assertions required to prevent sleep.
+    /// Deliberately avoids `.latencyCritical`, 30s fake user-activity heartbeats,
+    /// and `PreventDiskIdle` so CPU, SSDs, and Wi-Fi can save power naturally.
+    /// Adds display + Wi-Fi keep-alive assertions ONLY when the user opts into Remote Display mode.
     func acquirePowerAssertions() {
         stateLock.lock()
         releasePowerAssertionsLocked()
@@ -161,13 +210,45 @@ final class PowerManager: @unchecked Sendable {
             reason,
             &userIdleAssertionID
         )
+        
+        // 3. Optional Remote Display profile (VNC / Screens / Sills)
+        if remoteDisplayEnabled {
+            acquireRemoteDisplayAssertionsLocked()
+        }
         stateLock.unlock()
     }
     
-    /// Deprecated no-op kept for API compatibility.
-    /// Periodic `IOPMAssertionDeclareUserActivity` calls woke powerd/WindowServer/Wi-Fi every 30s
-    /// and drained battery excessively; kernel sleep assertions above handle keep-awake cleanly.
-    func refreshUserActivity() {}
+    private func acquireRemoteDisplayAssertionsLocked() {
+        if displayIdleAssertionID == 0 {
+            let displayReason = "Awake! Remote Display Framebuffer Keep-Alive" as CFString
+            _ = IOPMAssertionCreateWithName(
+                kIOPMAssertionTypePreventUserIdleDisplaySleep as CFString,
+                IOPMAssertionLevel(kIOPMAssertionLevelOn),
+                displayReason,
+                &displayIdleAssertionID
+            )
+        }
+        if networkClientAssertionID == 0 {
+            let netReason = "Awake! Remote Desktop Network Keep-Alive" as CFString
+            _ = IOPMAssertionCreateWithName(
+                "NetworkClientActive" as CFString,
+                IOPMAssertionLevel(kIOPMAssertionLevelOn),
+                netReason,
+                &networkClientAssertionID
+            )
+        }
+    }
+    
+    private func releaseRemoteDisplayAssertionsLocked() {
+        if displayIdleAssertionID != 0 {
+            IOPMAssertionRelease(displayIdleAssertionID)
+            displayIdleAssertionID = 0
+        }
+        if networkClientAssertionID != 0 {
+            IOPMAssertionRelease(networkClientAssertionID)
+            networkClientAssertionID = 0
+        }
+    }
     
     func releasePowerAssertions() {
         stateLock.lock()
@@ -187,6 +268,7 @@ final class PowerManager: @unchecked Sendable {
             IOPMAssertionRelease(userIdleAssertionID)
             userIdleAssertionID = 0
         }
+        releaseRemoteDisplayAssertionsLocked()
     }
     
     // MARK: - Passwordless sudo status & setup
@@ -208,14 +290,14 @@ final class PowerManager: @unchecked Sendable {
         }
     }
     
-    /// Configures passwordless sudo for pmset disablesleep by asking administrator privileges once.
+    /// Configures least-privilege passwordless sudo restricted strictly to `disablesleep 0` and `1`.
     func setupPasswordlessSudo() async throws {
         let userName = NSUserName()
-        let rule = "\(userName) ALL=(ALL) NOPASSWD: /usr/bin/pmset -a disablesleep *"
+        let rule = "\(userName) ALL=(ALL) NOPASSWD: /usr/bin/pmset -a disablesleep 0, /usr/bin/pmset -a disablesleep 1"
         let script = "do shell script \"echo '\(rule)' > /etc/sudoers.d/awake && chmod 0440 /etc/sudoers.d/awake\" with administrator privileges"
         
         return try await withCheckedThrowingContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
+            commandQueue.async {
                 var errorDict: NSDictionary?
                 guard let appleScript = NSAppleScript(source: script) else {
                     continuation.resume(throwing: PowerError.commandFailed("No se pudo inicializar AppleScript."))
@@ -252,6 +334,8 @@ final class PowerManager: @unchecked Sendable {
             let sudoProcess = Process()
             sudoProcess.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
             sudoProcess.arguments = ["-n", "/usr/bin/pmset", "-a", "disablesleep", "0"]
+            sudoProcess.standardOutput = FileHandle.nullDevice
+            sudoProcess.standardError = FileHandle.nullDevice
             try? sudoProcess.run()
             sudoProcess.waitUntilExit()
         }

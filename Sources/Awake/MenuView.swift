@@ -33,6 +33,17 @@ struct MenuView: View {
                 ) {
                     viewModel.toggleMuteOnLidClose()
                 }
+                
+                // Capsule 3: Optional Remote Display (VNC / Sills)
+                controlCapsule(
+                    title: loc.remoteTitle,
+                    subtitle: loc.remoteSubtitle,
+                    systemImage: "display",
+                    isOn: viewModel.isRemoteDisplayEnabled,
+                    isBusy: false
+                ) {
+                    viewModel.toggleRemoteDisplay()
+                }
             }
             .frame(maxWidth: .infinity)
             
@@ -113,9 +124,6 @@ struct MenuView: View {
                     )
             }
             .buttonStyle(.plain)
-            .help(launchManager.isEnabled
-                ? (loc.currentLanguage == .spanish ? "Iniciar al arrancar: Activado" : "Launch at login: Enabled")
-                : (loc.currentLanguage == .spanish ? "Iniciar al arrancar: Desactivado" : "Launch at login: Disabled"))
             
             HStack(spacing: 4) {
                 Circle()
@@ -224,53 +232,51 @@ struct MenuView: View {
     // MARK: - Diagnostics Capsule
     
     private var diagnosticsCapsule: some View {
-        HStack {
+        HStack(spacing: 0) {
             // Lid Sensor
-            HStack(spacing: 4) {
+            HStack(spacing: 3) {
                 Image(systemName: "macbook")
-                    .font(.system(size: 10))
+                    .font(.system(size: 9.5))
                     .foregroundColor(.white.opacity(0.7))
-                
-                Text(loc.lidPrefix)
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundColor(.white.opacity(0.7))
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
                 
                 Circle()
                     .fill(viewModel.isLidClosed ? Color.orange : Color(red: 0.2, green: 0.85, blue: 0.55))
                     .frame(width: 5, height: 5)
                 
                 Text(viewModel.isLidClosed ? loc.lidClosed : loc.lidOpen)
-                    .font(.system(size: 10, weight: .semibold))
+                    .font(.system(size: 9.5, weight: .semibold))
                     .foregroundColor(.white)
                     .lineLimit(1)
                     .fixedSize(horizontal: true, vertical: false)
             }
             
-            Spacer(minLength: 12)
+            Spacer(minLength: 6)
             
-            // USB
-            HStack(spacing: 4) {
-                Image(systemName: "cable.connector.horizontal")
-                    .font(.system(size: 10))
-                    .foregroundColor(.white.opacity(0.7))
+            // Power Source (AC / Battery)
+            HStack(spacing: 3) {
+                let isLowBatt = viewModel.isOnBattery && !viewModel.isCharging && (viewModel.batteryLevel ?? 100) <= 30
+                Image(systemName: powerSourceIcon)
+                    .font(.system(size: 9.5))
+                    .foregroundColor(isLowBatt ? .orange : (viewModel.isOnBattery ? .yellow : Color(red: 0.2, green: 0.85, blue: 0.55)))
                 
-                Text(loc.usbPrefix)
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundColor(.white.opacity(0.7))
+                Text(powerSourceLabel)
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundColor(isLowBatt ? .orange : .white)
                     .lineLimit(1)
                     .fixedSize(horizontal: true, vertical: false)
-                
-                if viewModel.isKeepAwakeEnabled {
-                    Image(systemName: "bolt.fill")
-                        .font(.system(size: 8))
-                        .foregroundColor(Color(red: 0.2, green: 0.85, blue: 0.55))
-                }
+            }
+            
+            Spacer(minLength: 6)
+            
+            // USB
+            HStack(spacing: 3) {
+                Image(systemName: "cable.connector.horizontal")
+                    .font(.system(size: 9.5))
+                    .foregroundColor(.white.opacity(0.7))
                 
                 Text(viewModel.isKeepAwakeEnabled ? loc.usbActive : loc.usbNormal)
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundColor(.white)
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundColor(viewModel.isKeepAwakeEnabled ? Color(red: 0.2, green: 0.85, blue: 0.55) : .white)
                     .lineLimit(1)
                     .fixedSize(horizontal: true, vertical: false)
             }
@@ -286,6 +292,27 @@ struct MenuView: View {
                         .stroke(Color.white.opacity(0.25), lineWidth: 0.6)
                 )
         )
+    }
+    
+    private var powerSourceIcon: String {
+        if !viewModel.isOnBattery || viewModel.isCharging {
+            return "bolt.fill"
+        }
+        let level = viewModel.batteryLevel ?? 100
+        if level >= 75 { return "battery.75" }
+        if level >= 50 { return "battery.50" }
+        if level >= 25 { return "battery.25" }
+        return "battery.0"
+    }
+    
+    private var powerSourceLabel: String {
+        if let level = viewModel.batteryLevel {
+            if !viewModel.isOnBattery {
+                return "AC"
+            }
+            return "\(level)%"
+        }
+        return viewModel.isOnBattery ? "Bat" : "AC"
     }
     
     // MARK: - Error Banner
@@ -314,7 +341,7 @@ struct MenuView: View {
     
     private var footerSection: some View {
         HStack(spacing: 5) {
-            Text("v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.5")")
+            Text("v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.6")")
                 .font(.system(size: 9))
                 .foregroundColor(.white.opacity(0.4))
             
@@ -363,11 +390,8 @@ struct MenuView: View {
             }
             .buttonStyle(.plain)
             
-            // Salir / Quit
+            // Salir / Quit (restoration runs once inside AppDelegate.applicationWillTerminate)
             Button(loc.quitButton) {
-                PowerManager.shared.restoreOnQuit()
-                BrightnessController.shared.restoreOnQuit()
-                AudioManager.shared.restoreOnQuit()
                 NSApplication.shared.terminate(nil)
             }
             .buttonStyle(.plain)

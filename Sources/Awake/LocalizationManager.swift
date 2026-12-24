@@ -54,6 +54,19 @@ final class LocalizationManager: ObservableObject {
         currentLanguage == .spanish ? "Silenciar al cerrar" : "Mute on lid close"
     }
     
+    var remoteTitle: String {
+        currentLanguage == .spanish ? "Remoto" : "Remote"
+    }
+    var remoteSubtitle: String {
+        currentLanguage == .spanish ? "Pantalla activa (VNC)" : "Keep display awake (VNC)"
+    }
+    
+    var lowBatteryAutoOffMessage: String {
+        currentLanguage == .spanish
+            ? "Awake! se desactivó automáticamente por batería baja (≤ 20%)."
+            : "Awake! turned off automatically due to low battery (≤ 20%)."
+    }
+    
     var statusActive: String {
         currentLanguage == .spanish ? "ACTIVO" : "ACTIVE"
     }
@@ -99,8 +112,8 @@ final class LocalizationManager: ObservableObject {
     
     var awakeFeatureDescription: String {
         currentLanguage == .spanish
-            ? "Tu Mac no entra en reposo al cerrar la tapa. Mantiene activos descargas, discos USB, procesos y escritorios remotos (Sills, VNC) sin requerir pantallas externas."
-            : "Your Mac won't sleep when closing the lid. Keeps downloads, USB drives, background tasks, and remote desktops (Sills, VNC) running without external displays."
+            ? "Tu Mac no entra en reposo al cerrar la tapa. Mantiene activos descargas y tareas en segundo plano con bajo consumo; si usas VNC/Sills, activa el modo Remoto."
+            : "Your Mac won't sleep when closing the lid. Keeps downloads and background tasks running with low power usage; toggle Remote mode for VNC/Sills."
     }
     
     var shhFeatureDescription: String {

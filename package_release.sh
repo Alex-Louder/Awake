@@ -2,17 +2,17 @@
 set -e
 
 # ==============================================================================
-# Awake! v1.0.5 Release Packaging Script
+# Awake! v1.0.6 Release Packaging Script
 # Generates:
-#   1. Awake-v1.0.5.dmg (Custom background, icon layout, /Applications symlink)
-#   2. Awake-v1.0.5.zip (Optimized for GitHub Releases)
+#   1. Awake-v1.0.6.dmg (Custom background, icon layout, /Applications symlink)
+#   2. Awake-v1.0.6.zip (Optimized for GitHub Releases)
 # Copies DMG to Desktop and outputs checksums.
 # ==============================================================================
 
 DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" >/dev/null 2>&1 && pwd )"
 cd "$DIR"
 
-VERSION="1.0.5"
+VERSION="1.0.6"
 APP_NAME="Awake!"
 APP_BUNDLE="$DIR/Awake!.app"
 RELEASE_DIR="$DIR/build/releases"
