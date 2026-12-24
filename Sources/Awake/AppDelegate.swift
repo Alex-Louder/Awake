@@ -179,9 +179,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // MacBook icon with "A!" rendered on the screen (bright when active, dimmed when asleep)
         let icon = createMacBookAIcon(isActive: isActive)
         button.image = icon
-        button.toolTip = isActive 
-            ? "Awake!: Activo (Clic para menú, ⌥-Clic para desactivar)" 
-            : "Awake!: Inactivo (Clic para menú, ⌥-Clic para activar)"
+        button.toolTip = nil
     }
     
     /// Generates a crisp vector MacBook with "A!" on the screen for the menu bar.

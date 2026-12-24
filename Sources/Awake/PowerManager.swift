@@ -16,18 +16,13 @@ enum PowerError: LocalizedError {
 }
 
 /// Manages system sleep prevention, pmset disablesleep state,
-/// and IOKit power assertions (keeping USB and services active).
+/// and minimal IOKit power assertions with zero polling or CPU pinning.
 final class PowerManager: @unchecked Sendable {
     static let shared = PowerManager()
     
+    private let stateLock = NSLock()
     private var systemSleepAssertionID: IOPMAssertionID = 0
     private var userIdleAssertionID: IOPMAssertionID = 0
-    private var displayIdleAssertionID: IOPMAssertionID = 0
-    private var diskIdleAssertionID: IOPMAssertionID = 0
-    private var networkClientAssertionID: IOPMAssertionID = 0
-    private var remoteUserAssertionID: IOPMAssertionID = 0
-    private var processActivityToken: NSObjectProtocol?
-    private var heartbeatTimer: DispatchSourceTimer?
     private var isKeepAwakeActive: Bool = false
     
     private init() {}
@@ -54,11 +49,8 @@ final class PowerManager: @unchecked Sendable {
                 if trimmed.starts(with: "SleepDisabled") {
                     // Split on any whitespace (including tabs \t emitted by pmset)
                     let parts = trimmed.split(whereSeparator: { $0.isWhitespace }).map { String($0) }
-                    if parts.count >= 2, parts[1] == "1" {
-                        return true
-                    }
-                    if trimmed.contains("1") {
-                        return true
+                    if parts.count >= 2 {
+                        return parts[1] == "1"
                     }
                 }
             }
@@ -94,10 +86,8 @@ final class PowerManager: @unchecked Sendable {
         
         if sudoSucceeded {
             if disabled {
-                self.isKeepAwakeActive = true
                 self.acquirePowerAssertions()
             } else {
-                self.isKeepAwakeActive = false
                 self.releasePowerAssertions()
             }
             return
@@ -130,10 +120,8 @@ final class PowerManager: @unchecked Sendable {
                 }
                 
                 if disabled {
-                    self.isKeepAwakeActive = true
                     self.acquirePowerAssertions()
                 } else {
-                    self.isKeepAwakeActive = false
                     self.releasePowerAssertions()
                 }
                 
@@ -144,13 +132,21 @@ final class PowerManager: @unchecked Sendable {
     
     // MARK: - IOKit Power Assertions
     
+    /// Acquires only the minimal kernel power assertions required to prevent sleep.
+    /// Deliberately avoids:
+    /// - `.latencyCritical` (pins P-cores / blocks CPU deep C-states, heating the Mac)
+    /// - 30s `IOPMAssertionDeclareUserActivity` heartbeat (fakes keyboard input endlessly)
+    /// - `PreventUserIdleDisplaySleep` (keeps GPU/WindowServer/display hot even when idle)
+    /// - `PreventDiskIdle` (keeps internal/external NVMe SSDs from entering low-power link states)
+    /// - `NetworkClientActive` (pins Wi-Fi radio in full-power D0 state)
     func acquirePowerAssertions() {
-        releasePowerAssertions()
-        self.isKeepAwakeActive = true
+        stateLock.lock()
+        releasePowerAssertionsLocked()
+        isKeepAwakeActive = true
         
-        let reason = "Awake! Mode (Uninterrupted Compute & USB Protection)" as CFString
+        let reason = "Awake! Mode (Prevent Sleep)" as CFString
         
-        // 1. Prevent System Sleep
+        // 1. Prevent System Sleep (clamshell / forced idle)
         _ = IOPMAssertionCreateWithName(
             kIOPMAssertionTypePreventSystemSleep as CFString,
             IOPMAssertionLevel(kIOPMAssertionLevelOn),
@@ -158,96 +154,31 @@ final class PowerManager: @unchecked Sendable {
             &systemSleepAssertionID
         )
         
-        // 2. Prevent User Idle Sleep
+        // 2. Prevent User Idle Sleep (allows display, GPU, Wi-Fi, and SSDs to save power naturally)
         _ = IOPMAssertionCreateWithName(
             kIOPMAssertionTypePreventUserIdleSystemSleep as CFString,
             IOPMAssertionLevel(kIOPMAssertionLevelOn),
             reason,
             &userIdleAssertionID
         )
-        
-        // 3. Prevent Display Sleep (Keeps WindowServer framebuffer live & prevents clamshell sleep)
-        let displayReason = "Awake! Virtual Framebuffer & Network Keep-Alive" as CFString
-        _ = IOPMAssertionCreateWithName(
-            kIOPMAssertionTypePreventUserIdleDisplaySleep as CFString,
-            IOPMAssertionLevel(kIOPMAssertionLevelOn),
-            displayReason,
-            &displayIdleAssertionID
-        )
-        
-        // 4. Prevent Disk Idle (Prevents internal/external SSDs from spinning down or throttling large downloads)
-        let diskReason = "Awake! High-Speed Disk I/O & Download Protection" as CFString
-        _ = IOPMAssertionCreateWithName(
-            "PreventDiskIdle" as CFString,
-            IOPMAssertionLevel(kIOPMAssertionLevelOn),
-            diskReason,
-            &diskIdleAssertionID
-        )
-        
-        // 5. Network Client Active (Keeps Wi-Fi card fully powered in D0 state, answering ARP, mDNS, Chrome downloads, SSH)
-        let netReason = "Awake! Remote Desktop & Headless Stream" as CFString
-        _ = IOPMAssertionCreateWithName(
-            "NetworkClientActive" as CFString,
-            IOPMAssertionLevel(kIOPMAssertionLevelOn),
-            netReason,
-            &networkClientAssertionID
-        )
-        
-        // 6. NSProcessInfo activity assertion (exempts process from macOS App Nap and latency throttling)
-        if processActivityToken == nil {
-            processActivityToken = ProcessInfo.processInfo.beginActivity(
-                options: [.userInitiated, .idleSystemSleepDisabled, .latencyCritical],
-                reason: "Awake! Uninterrupted Compute & Download Protection"
-            )
-        }
-        
-        // 7. Start continuous Keep-Alive Heartbeat (declares user activity every 30s to keep DeclUser active)
-        startHeartbeat()
+        stateLock.unlock()
     }
     
-    /// Periodically signals user activity to macOS IOKit power management so DeclUser never times out,
-    /// preventing App Nap from throttling background browser downloads or closing sockets.
-    /// CRUCIAL: Only executes if Awake! is currently ACTIVE, preventing DarkWake-to-FullWake bugs!
-    func refreshUserActivity() {
-        guard isKeepAwakeActive else { return }
-        
-        _ = IOPMAssertionDeclareUserActivity(
-            "Awake! Continuous Compute & Download Guard" as CFString,
-            kIOPMUserActiveLocal,
-            &remoteUserAssertionID
-        )
-    }
-    
-    private func startHeartbeat() {
-        stopHeartbeat()
-        guard isKeepAwakeActive else { return }
-        
-        // Immediate initial refresh
-        refreshUserActivity()
-        
-        let timer = DispatchSource.makeTimerSource(flags: [], queue: DispatchQueue.global(qos: .userInitiated))
-        timer.schedule(deadline: .now() + 30.0, repeating: 30.0, leeway: .seconds(2))
-        timer.setEventHandler { [weak self] in
-            guard let self = self, self.isKeepAwakeActive else { return }
-            self.refreshUserActivity()
-        }
-        timer.resume()
-        self.heartbeatTimer = timer
-    }
-    
-    private func stopHeartbeat() {
-        heartbeatTimer?.cancel()
-        heartbeatTimer = nil
-    }
+    /// Deprecated no-op kept for API compatibility.
+    /// Periodic `IOPMAssertionDeclareUserActivity` calls woke powerd/WindowServer/Wi-Fi every 30s
+    /// and drained battery excessively; kernel sleep assertions above handle keep-awake cleanly.
+    func refreshUserActivity() {}
     
     func releasePowerAssertions() {
+        stateLock.lock()
+        releasePowerAssertionsLocked()
+        stateLock.unlock()
+        AudioManager.shared.releaseAudioAssertion()
+    }
+    
+    private func releasePowerAssertionsLocked() {
         isKeepAwakeActive = false
-        stopHeartbeat()
         
-        if let token = processActivityToken {
-            ProcessInfo.processInfo.endActivity(token)
-            processActivityToken = nil
-        }
         if systemSleepAssertionID != 0 {
             IOPMAssertionRelease(systemSleepAssertionID)
             systemSleepAssertionID = 0
@@ -256,23 +187,6 @@ final class PowerManager: @unchecked Sendable {
             IOPMAssertionRelease(userIdleAssertionID)
             userIdleAssertionID = 0
         }
-        if displayIdleAssertionID != 0 {
-            IOPMAssertionRelease(displayIdleAssertionID)
-            displayIdleAssertionID = 0
-        }
-        if diskIdleAssertionID != 0 {
-            IOPMAssertionRelease(diskIdleAssertionID)
-            diskIdleAssertionID = 0
-        }
-        if networkClientAssertionID != 0 {
-            IOPMAssertionRelease(networkClientAssertionID)
-            networkClientAssertionID = 0
-        }
-        if remoteUserAssertionID != 0 {
-            IOPMAssertionRelease(remoteUserAssertionID)
-            remoteUserAssertionID = 0
-        }
-        AudioManager.shared.releaseAudioAssertion()
     }
     
     // MARK: - Passwordless sudo status & setup
@@ -328,8 +242,13 @@ final class PowerManager: @unchecked Sendable {
     /// Restores system power settings to default when quitting.
     /// Always forces disablesleep to 0 if sleep is currently disabled.
     func restoreOnQuit() {
-        releasePowerAssertions()
-        if readSleepDisabledStatus() || isKeepAwakeActive {
+        stateLock.lock()
+        let wasActive = isKeepAwakeActive
+        releasePowerAssertionsLocked()
+        stateLock.unlock()
+        AudioManager.shared.releaseAudioAssertion()
+        
+        if readSleepDisabledStatus() || wasActive {
             let sudoProcess = Process()
             sudoProcess.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
             sudoProcess.arguments = ["-n", "/usr/bin/pmset", "-a", "disablesleep", "0"]

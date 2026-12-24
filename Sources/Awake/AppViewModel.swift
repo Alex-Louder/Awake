@@ -54,6 +54,11 @@ final class AppViewModel: ObservableObject {
         lidDetector.setHighFrequencyMonitoring(self.isKeepAwakeEnabled)
         self.isLidClosed = lidDetector.isLidClosed
         
+        // If Awake! launches while the lid is already closed, dim the internal panel immediately
+        if self.isKeepAwakeEnabled && self.isLidClosed {
+            brightnessController.dimForLidClose()
+        }
+        
         // Listen to physical lid changes
         lidDetector.onLidStateChanged = { [weak self] closed in
             Task { @MainActor [weak self] in
@@ -80,7 +85,11 @@ final class AppViewModel: ObservableObject {
                     UserDefaults.standard.set(targetState, forKey: self.kKeepAwakePrefKey)
                     self.lidDetector.setHighFrequencyMonitoring(targetState)
                     
-                    if !targetState {
+                    if targetState {
+                        if self.isLidClosed {
+                            self.brightnessController.dimForLidClose()
+                        }
+                    } else {
                         // Ensure any audio assertion is released and display brightness restored immediately
                         self.audioManager.releaseAudioAssertion()
                         self.brightnessController.restoreForLidOpen()
@@ -89,11 +98,18 @@ final class AppViewModel: ObservableObject {
             } catch {
                 await MainActor.run {
                     self.isBusy = false
+                    let actualState = self.powerManager.readSleepDisabledStatus()
+                    self.isKeepAwakeEnabled = actualState
+                    self.isSystemSleepDisabled = actualState
+                    if actualState {
+                        self.powerManager.acquirePowerAssertions()
+                    } else {
+                        self.powerManager.releasePowerAssertions()
+                    }
                     if case PowerError.authorizationCancelled = error {
-                        self.isKeepAwakeEnabled = self.powerManager.readSleepDisabledStatus()
+                        // User cancelled prompt; no error banner needed
                     } else {
                         self.errorMessage = error.localizedDescription
-                        self.isKeepAwakeEnabled = self.powerManager.readSleepDisabledStatus()
                     }
                 }
             }
@@ -115,10 +131,17 @@ final class AppViewModel: ObservableObject {
         let currentSystemState = powerManager.readSleepDisabledStatus()
         self.isSystemSleepDisabled = currentSystemState
         
-        // Re-synchronize isKeepAwakeEnabled with system state if changed externally
+        // Re-synchronize isKeepAwakeEnabled AND power assertions with system state if changed externally
         if self.isKeepAwakeEnabled != currentSystemState {
             self.isKeepAwakeEnabled = currentSystemState
             UserDefaults.standard.set(currentSystemState, forKey: self.kKeepAwakePrefKey)
+            if currentSystemState {
+                powerManager.acquirePowerAssertions()
+            } else {
+                powerManager.releasePowerAssertions()
+                audioManager.releaseAudioAssertion()
+                brightnessController.restoreForLidOpen()
+            }
         }
         
         lidDetector.checkState()
@@ -138,9 +161,6 @@ final class AppViewModel: ObservableObject {
                 return
             }
             
-            // Refresh user activity immediately to prevent App Nap or clamshell throttle
-            powerManager.refreshUserActivity()
-            
             // Dim physical screen backlight without killing WindowServer framebuffer
             brightnessController.dimForLidClose()
             
@@ -155,12 +175,6 @@ final class AppViewModel: ObservableObject {
             // Lid opened: Always restore display brightness and release any audio assertions
             brightnessController.restoreForLidOpen()
             audioManager.handleLidOpened()
-            
-            // CRUCIAL: Only refresh user activity if Awake! is ACTIVE!
-            // Refreshing user activity while inactive wakes up macOS from DarkWake!
-            if isKeepAwakeEnabled {
-                powerManager.refreshUserActivity()
-            }
         }
     }
 }
